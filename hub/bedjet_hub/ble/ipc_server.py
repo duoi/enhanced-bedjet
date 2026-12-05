@@ -26,6 +26,7 @@ class IpcServer:
         self._server = None
         self._unsub = None
         self._unsub_metadata = None
+        self._unsub_connection = None
 
     def _broadcast_state(self, state):
         if not self.clients:
@@ -55,6 +56,17 @@ class IpcServer:
                 logger.error(f"Error broadcasting metadata to client: {e}")
                 self.clients.discard(writer)
 
+    def _broadcast_connection(self, connected: bool):
+        if not self.clients:
+            return
+        payload = json.dumps({"event": "connection_update", "connected": bool(connected)}) + "\n"
+        for writer in list(self.clients):
+            try:
+                writer.write(payload.encode())
+            except Exception as e:
+                logger.error(f"Error broadcasting connection state to client: {e}")
+                self.clients.discard(writer)
+
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         self.clients.add(writer)
 
@@ -66,6 +78,8 @@ class IpcServer:
             meta = self.ble.get_metadata()
             if meta:
                 self._broadcast_metadata(meta)
+            if hasattr(self.ble, "subscribe_connection"):
+                self._broadcast_connection(bool(getattr(self.ble, "is_connected", False)))
         except Exception:
             pass
 
@@ -146,6 +160,8 @@ class IpcServer:
         # finish, which would leave the hub holding empty names and firmware.
         self._unsub = self.ble.subscribe(self._broadcast_state)
         self._unsub_metadata = self.ble.subscribe_metadata(self._broadcast_metadata)
+        if hasattr(self.ble, "subscribe_connection"):
+            self._unsub_connection = self.ble.subscribe_connection(self._broadcast_connection)
         return self._server
 
     async def stop(self):
@@ -153,6 +169,8 @@ class IpcServer:
             self._unsub()
         if self._unsub_metadata:
             self._unsub_metadata()
+        if self._unsub_connection:
+            self._unsub_connection()
         if self._server:
             self._server.close()
             await self._server.wait_closed()

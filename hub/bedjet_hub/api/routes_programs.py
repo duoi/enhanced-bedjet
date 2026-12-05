@@ -85,13 +85,12 @@ def create_programs_router(db):
     @r.put("/programs/{program_id}")
     async def update_program(program_id: str, req: UpdateProgramRequest):
         steps = [s.model_dump() for s in req.steps] if req.steps is not None else None
-        u = await db.update_program(
-            program_id,
-            name=req.name,
-            steps=steps,
-            start_time_hhmm=req.startTime,
-            days=req.days,
-        )
+        kwargs = {"name": req.name, "steps": steps}
+        if "startTime" in req.model_fields_set:
+            kwargs["start_time_hhmm"] = req.startTime
+        if "days" in req.model_fields_set:
+            kwargs["days"] = req.days
+        u = await db.update_program(program_id, **kwargs)
         if not u:
             raise HTTPException(404, "Program not found")
         return u

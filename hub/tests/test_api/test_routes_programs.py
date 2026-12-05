@@ -104,3 +104,42 @@ def test_create_with_schedule(client):
     p2 = r2.json()
     assert p2["startTime"] == "22:00"
     assert p2["days"] == [1, 3, 5]
+
+
+def test_update_can_clear_schedule_with_null(client):
+    p = client.post(
+        "/api/programs",
+        json={
+            "name": "Scheduled",
+            "startTime": "00:00",
+            "days": [0, 1, 2, 3, 4, 5, 6],
+            "steps": [{"mode": "extended_heat", "temperatureC": 29.4, "durationMinutes": 570}],
+        },
+    ).json()
+
+    r = client.put(f"/api/programs/{p['id']}", json={"startTime": None, "days": []})
+    assert r.status_code == 200
+    assert r.json()["startTime"] is None
+    assert r.json()["days"] == []
+
+    p2 = client.get(f"/api/programs/{p['id']}").json()
+    assert p2["startTime"] is None
+    assert p2["days"] == []
+
+
+def test_update_omitting_schedule_preserves_existing_schedule(client):
+    p = client.post(
+        "/api/programs",
+        json={
+            "name": "Scheduled",
+            "startTime": "00:00",
+            "days": [0, 1, 2, 3, 4, 5, 6],
+            "steps": [{"mode": "extended_heat", "temperatureC": 29.4, "durationMinutes": 570}],
+        },
+    ).json()
+
+    r = client.put(f"/api/programs/{p['id']}", json={"name": "Renamed"})
+    assert r.status_code == 200
+    assert r.json()["name"] == "Renamed"
+    assert r.json()["startTime"] == "00:00"
+    assert r.json()["days"] == [0, 1, 2, 3, 4, 5, 6]

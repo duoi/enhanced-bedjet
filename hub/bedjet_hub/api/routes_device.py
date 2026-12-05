@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from bedjet_hub.ble.const import OperatingMode
@@ -94,7 +94,7 @@ def create_device_router(ble):
         }
 
     @r.post("/device/mode")
-    async def set_mode(req: ModeRequest):
+    async def set_mode(req: ModeRequest, request: Request):
         mode = MODE_MAP.get(req.mode)
         if mode is None:
             raise HTTPException(422, f"Invalid mode: {req.mode}")
@@ -102,6 +102,8 @@ def create_device_router(ble):
             await ble.set_mode(mode)
         except Exception as e:
             return {"ok": False, "error": str(e)}
+        if hasattr(request.app.state, "scheduler"):
+            await request.app.state.scheduler.stop_program()
         return {"ok": True}
 
     @r.post("/device/fan")

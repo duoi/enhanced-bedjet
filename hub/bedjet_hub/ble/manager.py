@@ -62,8 +62,11 @@ class BleManager:
         self._metadata = DeviceMetadata(address=address, model="v3")
         self._subscribers: list[Callable[[DeviceState], None]] = []
         self._metadata_subscribers: list[Callable[[DeviceMetadata], None]] = []
+        self._connection_subscribers: list[Callable[[bool], None]] = []
         self._jitter = JitterSuppressor()
         self._command_queue: asyncio.Queue[bytes] = asyncio.Queue()
+        self._connect_lock = asyncio.Lock()
+        self._mode_lock = asyncio.Lock()
         self._reconnect_task: asyncio.Task[None] | None = None
         self._command_worker_task: asyncio.Task[None] | None = None
         self._last_activity = datetime.now(UTC)
@@ -102,6 +105,30 @@ class BleManager:
 
         return unsub
 
+    def subscribe_connection(self, cb: Callable[[bool], None]) -> Callable[[], None]:
+        """Register a callback for BLE connection state changes."""
+        self._connection_subscribers.append(cb)
+
+        def unsub() -> None:
+            if cb in self._connection_subscribers:
+                self._connection_subscribers.remove(cb)
+
+        return unsub
+
+    def _notify_connection_subscribers(self, connected: bool) -> None:
+        for cb in list(self._connection_subscribers):
+            try:
+                cb(connected)
+            except Exception:
+                logger.exception("Connection subscriber failed")
+
+    def _flush_command_queue(self) -> None:
+        while not self._command_queue.empty():
+            try:
+                self._command_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+
     def reset_activity_timer(self) -> None:
         self._last_activity = datetime.now(UTC)
 
@@ -138,9 +165,19 @@ class BleManager:
         """Callback passed to establish_connection; fires on unexpected disconnect."""
         logger.warning("BLE device disconnected unexpectedly")
         self._connected = False
-        import subprocess
+        self._flush_command_queue()
+        self._notify_connection_subscribers(False)
         if self._address:
-            subprocess.run(["bluetoothctl", "disconnect", self._address], capture_output=True)
+            import subprocess
+
+            def _bt_disconnect(addr: str) -> None:
+                subprocess.run(["bluetoothctl", "disconnect", addr], capture_output=True)
+
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(asyncio.to_thread(_bt_disconnect, self._address))
+            except RuntimeError:
+                _bt_disconnect(self._address)
 
     async def connect(self) -> None:
         """Establish a BLE connection via establish_connection.
@@ -149,56 +186,61 @@ class BleManager:
         and automatic retry with backoff. Cleans up partial state on
         post-connection failures (e.g. start_notify).
         """
-        if self._connected:
-            return
+        async with self._connect_lock:
+            if self._connected:
+                return
 
-        device = await self._resolve_ble_device()
-        name = self._metadata.name or device.name or device.address
+            device = await self._resolve_ble_device()
+            name = self._metadata.name or device.name or device.address
 
-        client = await establish_connection(
-            BleakClientWithServiceCache,
-            device,
-            name=name,
-            disconnected_callback=self._on_disconnect,
-            max_attempts=4,
-        )
-        try:
-            v2s = any(
-                ch.uuid.lower() == BEDJET_V2_STATUS_UUID.lower()
-                for svc in client.services
-                for ch in svc.characteristics
+            client = await establish_connection(
+                BleakClientWithServiceCache,
+                device,
+                name=name,
+                disconnected_callback=self._on_disconnect,
+                max_attempts=4,
             )
-            if v2s:
-                self._model = "v2"
-                self._metadata.model = "v2"
-                self._metadata.name = "BedJet V2"
-                self._metadata.firmware_version = "ISSC V2"
-                await client.write_gatt_char(BEDJET_V2_COMMAND_UUID, V2_WAKE_PACKET)
-            else:
-                self._model = "v3"
-            su = BEDJET_V2_STATUS_UUID if self._model == "v2" else BEDJET3_STATUS_UUID
-            await client.start_notify(su, self._on_notification)
-        except Exception:
             try:
-                await client.disconnect()
+                v2s = any(
+                    ch.uuid.lower() == BEDJET_V2_STATUS_UUID.lower()
+                    for svc in client.services
+                    for ch in svc.characteristics
+                )
+                if v2s:
+                    self._model = "v2"
+                    self._metadata.model = "v2"
+                    self._metadata.name = "BedJet V2"
+                    self._metadata.firmware_version = "ISSC V2"
+                    await client.write_gatt_char(BEDJET_V2_COMMAND_UUID, V2_WAKE_PACKET)
+                else:
+                    self._model = "v3"
+                su = BEDJET_V2_STATUS_UUID if self._model == "v2" else BEDJET3_STATUS_UUID
+                await client.start_notify(su, self._on_notification)
             except Exception:
-                pass
-            self._client = None
-            raise
-        self._client = client
-        self._connected = True
-        self.reset_activity_timer()
-        if self._model == "v3":
-            await self._perform_v3_initial_reads()
-        # Publish the handshake metadata now that it is complete: a client that
-        # attached to the IPC socket before the reads finished is holding the
-        # empty snapshot, and nothing else would ever correct it.
-        self._notify_metadata_subscribers()
-        await self._wait_for_ready()
-        self._command_worker_task = asyncio.create_task(self._command_worker())
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                self._client = None
+                raise
+            self._client = client
+            self._connected = True
+            self._notify_connection_subscribers(True)
+            self.reset_activity_timer()
+            if self._model == "v3":
+                await self._perform_v3_initial_reads()
+            # Publish the handshake metadata now that it is complete: a client that
+            # attached to the IPC socket before the reads finished is holding the
+            # empty snapshot, and nothing else would ever correct it.
+            self._notify_metadata_subscribers()
+            await self._wait_for_ready()
+            if self._command_worker_task and not self._command_worker_task.done():
+                self._command_worker_task.cancel()
+            self._command_worker_task = asyncio.create_task(self._command_worker())
 
     async def disconnect(self):
         self._shutdown = True
+        self._flush_command_queue()
         if self._command_worker_task:
             self._command_worker_task.cancel()
         if self._reconnect_task:
@@ -213,23 +255,27 @@ class BleManager:
                 await self._client.disconnect()
             except Exception:
                 pass
+        was_connected = self._connected
         self._connected = False
         self._client = None
+        if was_connected:
+            self._notify_connection_subscribers(False)
 
     async def set_mode(self, mode):
-        if self._model == "v2":
-            await self._set_mode_v2(mode)
-            return
-        preserve = self._runtime_to_preserve(mode)
-        await self._enqueue_command(protocol_v3.encode_button(self._mode_to_button(mode)))
-        await self._wait_for_mode_change(mode)
-        if preserve is not None:
-            # The firmware wipes the runtime back to the mode default on
-            # every mode change. Put the remaining time back so that only
-            # an explicit set_runtime() call may change the timer.
-            await asyncio.sleep(1.0)
-            minutes = preserve // 60
-            await self.set_runtime(minutes // 60, minutes % 60)
+        async with self._mode_lock:
+            if self._model == "v2":
+                await self._set_mode_v2(mode)
+                return
+            preserve = self._runtime_to_preserve(mode)
+            await self._enqueue_command(protocol_v3.encode_button(self._mode_to_button(mode)))
+            await self._wait_for_mode_change(mode)
+            if preserve is not None:
+                # The firmware wipes the runtime back to the mode default on
+                # every mode change. Put the remaining time back so that only
+                # an explicit set_runtime() call may change the timer.
+                await asyncio.sleep(1.0)
+                minutes = preserve // 60
+                await self.set_runtime(minutes // 60, minutes % 60)
 
     # Modes in which the device is actively running a timed session.
     _RUNNING_MODES = (
@@ -338,7 +384,15 @@ class BleManager:
                 continue
             except asyncio.CancelledError:
                 break
-            await self._write_command(cmd)
+            try:
+                await self._write_command(cmd)
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("BLE command write failed; marking device disconnected")
+                self._connected = False
+                self._flush_command_queue()
+                self._notify_connection_subscribers(False)
 
     async def _process_command_queue_once(self):
         try:
@@ -369,6 +423,9 @@ class BleManager:
         except ValueError:
             return
         now = datetime.now(UTC)
+        prev_mode = self._state.mode
+        prev_target = self._state.target_temperature_c
+        prev_fan = self._state.fan_speed_percent
         acc, ct = self._jitter.update_temperature(raw.current_temperature_c, now)
         self._state.current_temperature_c = ct
         self._state.ambient_temperature_c = raw.ambient_temperature_c
@@ -384,7 +441,12 @@ class BleManager:
         ne = now + timedelta(seconds=raw.runtime_remaining_seconds) if raw.runtime_remaining_seconds > 0 else None
         ea, et = self._jitter.update_end_time(ne, now)
         self._state.run_end_time = et
-        if acc or ea:
+        control_changed = (
+            raw.mode != prev_mode
+            or raw.target_temperature_c != prev_target
+            or raw.fan_speed_percent != prev_fan
+        )
+        if acc or ea or control_changed:
             self._notify_subscribers(self._state)
 
     def _notify_subscribers(self, state):

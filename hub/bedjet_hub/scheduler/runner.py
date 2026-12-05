@@ -87,7 +87,9 @@ class Scheduler:
             current_step_index=csi,
             started_at=now.isoformat(),
         )
-        self._timer_task = asyncio.create_task(self._step_timer(program, csi, now + timedelta(seconds=rem)))
+        if self._timer_task and not self._timer_task.done():
+            self._timer_task.cancel()
+        self._timer_task = asyncio.create_task(self._step_timer(program, csi, rem))
 
     async def stop_program(self):
         if self._timer_task:
@@ -117,13 +119,14 @@ class Scheduler:
             logger.exception("Failed to resume program %s", active["program_id"])
             await self._db.delete_active_sequence()
 
-    async def _step_timer(self, program, idx, end_time):
-        sl = (end_time - datetime.now(UTC)).total_seconds()
-        if sl > 0:
-            await asyncio.sleep(sl)
+    async def _step_timer(self, program, idx, delay_seconds):
+        if delay_seconds > 0:
+            await asyncio.sleep(delay_seconds)
         if self._shutdown:
             return
         ni = idx + 1
+        while ni < len(program["steps"]) and program["steps"][ni]["durationMinutes"] == 0:
+            ni += 1
         if ni >= len(program["steps"]):
             if self._ble.get_state().mode != OperatingMode.STANDBY:
                 await self._ble.set_mode(OperatingMode.STANDBY)
@@ -137,8 +140,7 @@ class Scheduler:
             await self._ble.set_fan_speed(ns["fanSpeedPercent"])
         await self._ble.set_runtime(ns["durationMinutes"] // 60, ns["durationMinutes"] % 60)
         await self._db.update_active_sequence_step(ni)
-        ne = datetime.now(UTC) + timedelta(seconds=ns["durationMinutes"] * 60)
-        self._timer_task = asyncio.create_task(self._step_timer(program, ni, ne))
+        self._timer_task = asyncio.create_task(self._step_timer(program, ni, ns["durationMinutes"] * 60))
 
     async def _poll_loop(self):
         while not self._shutdown:
@@ -152,10 +154,12 @@ class Scheduler:
         if now is None:
             now = datetime.now()
 
+        minute_key = now.strftime("%Y-%m-%d %H:%M")
         current_minute = now.strftime("%H:%M")
 
-        if self._last_polled_minute == current_minute:
+        if self._last_polled_minute == minute_key:
             return
+        self._last_polled_minute = minute_key
 
         weekday = now.weekday()
         programs = await self._db.list_programs()
@@ -173,8 +177,6 @@ class Scheduler:
                 if self._timer_task:
                     self._timer_task.cancel()
                     self._timer_task = None
-
-                self._last_polled_minute = current_minute
 
                 # activate_program expects a UTC aware datetime
                 st = now.astimezone(UTC) if now.tzinfo else datetime.now(UTC)

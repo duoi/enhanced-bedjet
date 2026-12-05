@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 import aiosqlite
 
 DEFAULT_PREFS = {"temperatureUnit": "celsius", "defaultFanSpeedPercent": 50, "autoSyncClock": True}
+_UNSET = object()
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS programs(
     id TEXT PRIMARY KEY,
@@ -114,16 +115,19 @@ class Database:
             ps.append(self._normalize_program(p))
         return ps
 
-    async def update_program(self, pid, name=None, steps=None, start_time_hhmm=None, days=None):
+    async def update_program(self, pid, name=None, steps=None, start_time_hhmm=_UNSET, days=_UNSET):
         if not await self.get_program(pid):
             return None
         now = datetime.now(UTC).isoformat()
         if name:
             await self._db.execute("UPDATE programs SET name=?,updated_at=?WHERE id=?", (name, now, pid))
-        if start_time_hhmm is not None:
+        if start_time_hhmm is not _UNSET:
             await self._db.execute("UPDATE programs SET start_time_hhmm=? WHERE id=?", (start_time_hhmm, pid))
-        if days is not None:
-            await self._db.execute("UPDATE programs SET days=? WHERE id=?", (json.dumps(days), pid))
+        if days is not _UNSET:
+            await self._db.execute(
+                "UPDATE programs SET days=? WHERE id=?",
+                (json.dumps(days) if days is not None else None, pid),
+            )
         if steps is not None:
             await self._db.execute("DELETE FROM program_steps WHERE program_id=?", (pid,))
             for i, s in enumerate(steps):

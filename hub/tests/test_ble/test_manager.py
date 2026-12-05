@@ -624,3 +624,106 @@ async def test_initial_reads_warn_when_nothing_could_be_read(mgr, caplog):
         await mgr._perform_v3_initial_reads()
 
     assert any("will stay blank" in r.message for r in caplog.records)
+
+
+async def test_reconnect_does_not_spawn_duplicate_command_workers(mgr, ble_device):
+    mock_client = MagicMock()
+    mock_client.services = []
+    mock_client.start_notify = AsyncMock()
+    mock_client.read_gatt_char = AsyncMock(side_effect=OSError("skip"))
+
+    with (
+        patch("bedjet_hub.ble.manager.establish_connection", new_callable=AsyncMock, return_value=mock_client),
+        patch.object(mgr, "_resolve_ble_device", new_callable=AsyncMock, return_value=ble_device),
+        patch.object(mgr, "_wait_for_ready", new_callable=AsyncMock),
+    ):
+        await mgr.connect()
+        first_worker = mgr._command_worker_task
+        assert first_worker is not None and not first_worker.done()
+
+        mgr._connected = False
+        await mgr.connect()
+        await asyncio.sleep(0)
+        assert first_worker.cancelled()
+        assert mgr._command_worker_task is not first_worker
+
+    await mgr.disconnect()
+
+
+async def test_command_worker_survives_write_error_and_marks_disconnected(mgr):
+    mgr._connected = True
+    mgr._client = MagicMock()
+    mgr._client.write_gatt_char = AsyncMock(side_effect=OSError("ble write failed"))
+
+    worker = asyncio.create_task(mgr._command_worker())
+    await mgr._command_queue.put(b"\x01\x02")
+    await asyncio.sleep(0.05)
+
+    assert not worker.done(), "command worker must not die on write error"
+    assert mgr.is_connected is False
+    mgr._shutdown = True
+    worker.cancel()
+    await worker
+
+
+async def test_disconnect_flushes_stale_command_queue(mgr):
+    mgr._connected = True
+    await mgr._command_queue.put(b"\x01\x02")
+    await mgr._command_queue.put(b"\x03\x04")
+    assert mgr._command_queue.qsize() == 2
+
+    mgr._on_disconnect(MagicMock())
+    assert mgr._command_queue.empty()
+
+
+async def test_notification_notifies_on_mode_change_even_when_jitter_suppressed(mgr):
+    from bedjet_hub.ble.state import DeviceState
+
+    seen = []
+    mgr.subscribe(lambda s: seen.append(s.mode))
+
+    # First notification sets baseline temperature and mode=COOL
+    raw1 = DeviceState(
+        mode=OperatingMode.COOL,
+        current_temperature_c=25.0,
+        target_temperature_c=20.0,
+        ambient_temperature_c=24.0,
+        fan_speed_percent=50,
+        runtime_remaining_seconds=3600,
+    )
+    # Second notification changes mode to HEAT with identical temperature & runtime
+    raw2 = DeviceState(
+        mode=OperatingMode.HEAT,
+        current_temperature_c=25.0,
+        target_temperature_c=20.0,
+        ambient_temperature_c=24.0,
+        fan_speed_percent=50,
+        runtime_remaining_seconds=3600,
+    )
+    with patch("bedjet_hub.ble.manager.protocol_v3.decode_status_notification", side_effect=[raw1, raw2]):
+        mgr._on_notification("sender", b"\x00" * 20)
+        mgr._on_notification("sender", b"\x00" * 20)
+
+    assert seen == [OperatingMode.COOL, OperatingMode.HEAT]
+
+
+async def test_connection_subscribers_notified_on_connect_and_disconnect(mgr, ble_device):
+    events = []
+    unsub = mgr.subscribe_connection(events.append)
+
+    mock_client = MagicMock()
+    mock_client.services = []
+    mock_client.start_notify = AsyncMock()
+    mock_client.read_gatt_char = AsyncMock(side_effect=OSError("skip"))
+
+    with (
+        patch("bedjet_hub.ble.manager.establish_connection", new_callable=AsyncMock, return_value=mock_client),
+        patch.object(mgr, "_resolve_ble_device", new_callable=AsyncMock, return_value=ble_device),
+        patch.object(mgr, "_wait_for_ready", new_callable=AsyncMock),
+    ):
+        await mgr.connect()
+
+    mgr._on_disconnect(mock_client)
+    unsub()
+    assert events == [True, False]
+    await mgr.disconnect()

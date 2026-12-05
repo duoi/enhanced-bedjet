@@ -18,7 +18,10 @@ class BleProxyClient:
         self._req_id = 0
         self._pending_requests = {}
         self._read_task = None
-        self._connected = False
+        self._reconnect_task = None
+        self._ipc_connected = False
+        self._ble_connected: bool | None = None
+        self._shutdown = False
 
         # Local state cache
         self._state = DeviceState()
@@ -27,7 +30,11 @@ class BleProxyClient:
 
     @property
     def is_connected(self) -> bool:
-        return self._connected
+        if not self._ipc_connected:
+            return False
+        if self._ble_connected is not None:
+            return self._ble_connected
+        return True
 
     def get_state(self) -> DeviceState:
         return self._state
@@ -76,46 +83,67 @@ class BleProxyClient:
 
     async def connect(self):
         """Connects to the UDS daemon with exponential backoff (Edge Case 6)."""
+        self._shutdown = False
         retries = 0
-        while not self._connected:
+        while not self._ipc_connected and not self._shutdown:
             try:
                 self.reader, self.writer = await asyncio.open_unix_connection(self.sock_path)
-                self._connected = True
+                self._ipc_connected = True
                 self._read_task = asyncio.create_task(self._read_loop())
                 logger.info(f"Connected to BLE UDS at {self.sock_path}")
             except Exception as e:
+                if self._shutdown:
+                    break
                 retries += 1
                 delay = min(5.0, 0.5 * (1.5 ** retries))
                 logger.warning(f"Waiting for BLE daemon (attempt {retries})... ({e})")
                 await asyncio.sleep(delay)
 
-    async def disconnect(self):
-        """Cleanly disconnects."""
-        self._connected = False
-
-        # Cancel all pending requests so they don't hang (Edge Case 3)
+    def _fail_pending_requests(self):
         for _req_id, fut in list(self._pending_requests.items()):
             if not fut.done():
                 fut.set_exception(ConnectionError("IPC disconnected"))
         self._pending_requests.clear()
 
-        if self._read_task:
+    async def _close_transport(self):
+        writer = self.writer
+        self.writer = None
+        self.reader = None
+        if writer:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    async def disconnect(self):
+        """Cleanly disconnects without triggering automatic reconnect."""
+        self._shutdown = True
+        self._ipc_connected = False
+        self._fail_pending_requests()
+
+        if self._reconnect_task and not self._reconnect_task.done():
+            self._reconnect_task.cancel()
+            try:
+                await self._reconnect_task
+            except asyncio.CancelledError:
+                pass
+        self._reconnect_task = None
+
+        current = asyncio.current_task()
+        if self._read_task and self._read_task is not current and not self._read_task.done():
             self._read_task.cancel()
             try:
                 await self._read_task
             except asyncio.CancelledError:
                 pass
+        self._read_task = None
 
-        if self.writer:
-            self.writer.close()
-            try:
-                await self.writer.wait_closed()
-            except Exception:
-                pass
+        await self._close_transport()
 
     async def _read_loop(self):
         try:
-            while True:
+            while not self._shutdown and self.reader is not None:
                 line = await self.reader.readline()
                 if not line:
                     break
@@ -129,6 +157,10 @@ class BleProxyClient:
                     continue
                 elif payload.get("event") == "metadata_update":
                     self._metadata = self._parse_metadata(payload.get("data", {}))
+                    continue
+                elif payload.get("event") == "connection_update":
+                    self._ble_connected = bool(payload.get("connected", False))
+                    self._notify_subscribers(self._state)
                     continue
 
                 # Handle Command Responses
@@ -145,12 +177,14 @@ class BleProxyClient:
         except Exception as e:
             logger.error(f"BleProxyClient read loop error: {e}")
         finally:
-            await self.disconnect()
-            # If the daemon dies, start trying to reconnect
-            asyncio.create_task(self.connect())
+            self._ipc_connected = False
+            self._fail_pending_requests()
+            await self._close_transport()
+            if not self._shutdown and (self._reconnect_task is None or self._reconnect_task.done()):
+                self._reconnect_task = asyncio.create_task(self.connect())
 
     async def _send_command(self, cmd: str, args=None):
-        if not self._connected:
+        if not self._ipc_connected:
             raise ConnectionError("Not connected to BLE daemon")
 
         self._req_id += 1

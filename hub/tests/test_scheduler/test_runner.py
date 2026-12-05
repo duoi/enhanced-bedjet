@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 from datetime import UTC, datetime, timedelta
@@ -122,3 +123,66 @@ async def test_polling_activates_scheduled_program(sched):
     mock_now_wrong_time = datetime(2026, 4, 15, 22, 1, 0, tzinfo=UTC)
     await s._poll_schedules(now=mock_now_wrong_time)
     ble.set_mode.assert_not_called()
+
+
+async def test_polling_fires_again_on_subsequent_day_without_restart(sched):
+    s, db, ble = sched
+    await db.create_program(
+        name="Nightly",
+        steps=[{"mode": "heat", "temperatureC": 38, "fanSpeedPercent": 60, "durationMinutes": 30}],
+        start_time_hhmm="00:00",
+        days=[0, 1, 2, 3, 4, 5, 6],
+    )
+
+    # Day 1 at 00:00:00 -> fires
+    await s._poll_schedules(now=datetime(2099, 4, 15, 0, 0, 0, tzinfo=UTC))
+    assert ble.set_mode.call_count == 1
+
+    # Same minute 20s later -> deduped
+    await db.delete_active_sequence()
+    await s._poll_schedules(now=datetime(2099, 4, 15, 0, 0, 20, tzinfo=UTC))
+    assert ble.set_mode.call_count == 1
+
+    # Next minute 00:01 -> advances poll watermark, does not fire
+    await s._poll_schedules(now=datetime(2099, 4, 15, 0, 1, 0, tzinfo=UTC))
+    assert ble.set_mode.call_count == 1
+
+    # Day 2 at 00:00:00 -> must fire again without restarting scheduler
+    await s._poll_schedules(now=datetime(2099, 4, 16, 0, 0, 0, tzinfo=UTC))
+    assert ble.set_mode.call_count == 2
+
+
+async def test_polling_fires_on_next_day_even_without_intermediate_minute(sched):
+    s, db, ble = sched
+    await db.create_program(
+        name="Nightly",
+        steps=[{"mode": "heat", "temperatureC": 38, "fanSpeedPercent": 60, "durationMinutes": 30}],
+        start_time_hhmm="00:00",
+        days=[0, 1, 2, 3, 4, 5, 6],
+    )
+
+    await s._poll_schedules(now=datetime(2099, 4, 15, 0, 0, 0, tzinfo=UTC))
+    assert ble.set_mode.call_count == 1
+    await db.delete_active_sequence()
+
+    await s._poll_schedules(now=datetime(2099, 4, 16, 0, 0, 0, tzinfo=UTC))
+    assert ble.set_mode.call_count == 2
+
+
+async def test_activate_cancels_previous_timer_task(sched):
+    s, db, ble = sched
+    p1 = await db.create_program(
+        name="First", steps=[{"mode": "heat", "temperatureC": 38, "fanSpeedPercent": 60, "durationMinutes": 30}]
+    )
+    p2 = await db.create_program(
+        name="Second", steps=[{"mode": "cool", "temperatureC": 20, "fanSpeedPercent": 50, "durationMinutes": 60}]
+    )
+    now = datetime.now(UTC)
+    await s.activate_program(p1, now, now=now)
+    first_task = s._timer_task
+    assert first_task is not None and not first_task.done()
+
+    await s.activate_program(p2, now, now=now)
+    await asyncio.sleep(0)
+    assert first_task.cancelled()
+    assert s._timer_task is not first_task

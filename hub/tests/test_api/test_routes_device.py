@@ -120,3 +120,13 @@ def test_memory_bad(client):
 
 def test_biorhythm(client):
     assert client.post("/api/device/biorhythm/2").json()["ok"]
+
+
+def test_manual_mode_change_stops_active_program(client):
+    from unittest.mock import AsyncMock
+
+    sched = AsyncMock()
+    client.app.state.scheduler = sched
+    r = client.post("/api/device/mode", json={"mode": "cool"})
+    assert r.json()["ok"]
+    sched.stop_program.assert_awaited_once()
