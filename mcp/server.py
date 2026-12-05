@@ -384,8 +384,8 @@ TOOLS = [
                         "required": ["mode", "durationMinutes"],
                     },
                 },
-                "startTime": {"type": "string", "description": "Time of day to start (HH:MM) or null to clear schedule."},
-                "days": {"type": "array", "items": {"type": "integer"}, "description": "Days to run (0=Monday) or null to clear."}
+                "startTime": {"type": ["string", "null"], "description": "Time of day to start (HH:MM) or null to clear schedule."},
+                "days": {"type": ["array", "null"], "items": {"type": "integer"}, "description": "Days to run (0=Monday) or null to clear."}
             },
             "required": ["programId"],
         },
