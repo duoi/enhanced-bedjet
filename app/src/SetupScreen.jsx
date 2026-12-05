@@ -3,7 +3,7 @@
  * server forwarding to the hub). If the probe succeeds, connects
  * immediately in proxy mode. Otherwise shows manual address entry.
  */
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { testHubConnection, DEFAULT_HUB_ADDRESS } from "./api";
 
 export default function SetupScreen({ onConnect, onSkip }) {
@@ -11,6 +11,14 @@ export default function SetupScreen({ onConnect, onSkip }) {
   const [addr, setAddr] = useState(DEFAULT_HUB_ADDRESS);
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState("");
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const stableOnConnect = useCallback(onConnect, [onConnect]);
 
@@ -35,11 +43,13 @@ export default function SetupScreen({ onConnect, onSkip }) {
     setError("");
     try {
       await testHubConnection(trimmed);
-      onConnect(trimmed);
+      if (mountedRef.current) onConnect(trimmed);
     } catch {
-      setError("Could not reach hub. Check the address and try again.");
+      if (mountedRef.current) {
+        setError("Could not reach hub. Check the address and try again.");
+      }
     }
-    setTesting(false);
+    if (mountedRef.current) setTesting(false);
   };
 
   if (probing) {

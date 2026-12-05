@@ -156,4 +156,42 @@ describe("ProgramEditor", () => {
     fireEvent.change(screen.getByLabelText("End AM/PM"), { target: { value: "PM" } });
     expect(screen.getByText("1h 30m")).toBeInTheDocument();
   });
+
+  it("saving a newly added step includes a valid mode field", async () => {
+    const { api } = await import("./api");
+    await openEditor();
+    fireEvent.change(screen.getByPlaceholderText("Program name"), {
+      target: { value: "Test Night" },
+    });
+    fireEvent.click(screen.getByText("+ Add Step"));
+    fireEvent.click(screen.getByText("Save"));
+    await vi.waitFor(() => expect(api.createProgram).toHaveBeenCalled());
+    const payload = api.createProgram.mock.calls[0][0];
+    expect(payload.steps).toHaveLength(1);
+    expect(typeof payload.steps[0].mode).toBe("string");
+    expect(payload.steps[0].mode.length).toBeGreaterThan(0);
+  });
+
+  it("enabling schedule without selecting any days disables Save and shows error", async () => {
+    await openEditor();
+    fireEvent.change(screen.getByPlaceholderText("Program name"), {
+      target: { value: "No Days" },
+    });
+    await enableSchedule();
+    expect(screen.getByText(/select at least one day/i)).toBeInTheDocument();
+    expect(screen.getByText("Save")).toBeDisabled();
+  });
+
+  it("displays an error message when saving fails", async () => {
+    const { api } = await import("./api");
+    api.createProgram.mockRejectedValueOnce(new Error("Server rejected"));
+    await openEditor();
+    fireEvent.change(screen.getByPlaceholderText("Program name"), {
+      target: { value: "Broken" },
+    });
+    fireEvent.click(screen.getByText("Save"));
+    await vi.waitFor(() =>
+      expect(screen.getByText(/Server rejected/i)).toBeInTheDocument(),
+    );
+  });
 });

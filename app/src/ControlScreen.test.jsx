@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, act } from "@testing-library/react";
 import ControlScreen from "./ControlScreen";
 
 const mockSetPreferences = vi.fn();
@@ -201,5 +201,52 @@ describe("ControlScreen", () => {
     expect(screen.getByText("75")).toBeInTheDocument();
 
     vi.useRealTimers();
+  });
+
+  it("clears pendingMode when api.setMode resolves with ok: false", async () => {
+    const api = await getApi();
+    api.setMode.mockResolvedValueOnce({ ok: false, error: "Not connected" });
+    hubState.deviceState = { mode: "standby" };
+    const { container } = render(<ControlScreen />);
+    const heatBtn = Array.from(container.querySelectorAll(".mode-btn")).find(
+      (b) => b.textContent.includes("Heat"),
+    );
+    fireEvent.click(heatBtn);
+    await vi.waitFor(() => {
+      expect(heatBtn.classList.contains("loading")).toBe(false);
+      expect(heatBtn.disabled).toBe(false);
+    });
+  });
+
+  it("clears pendingMode after safety timeout when server never confirms", async () => {
+    vi.useFakeTimers();
+    const api = await getApi();
+    api.setMode.mockResolvedValueOnce({ ok: true });
+    hubState.deviceState = { mode: "standby" };
+    const { container } = render(<ControlScreen />);
+    const heatBtn = Array.from(container.querySelectorAll(".mode-btn")).find(
+      (b) => b.textContent.includes("Heat"),
+    );
+    fireEvent.click(heatBtn);
+    expect(heatBtn.classList.contains("loading")).toBe(true);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5500);
+    });
+    expect(heatBtn.classList.contains("loading")).toBe(false);
+    expect(heatBtn.disabled).toBe(false);
+    vi.useRealTimers();
+  });
+
+  it("tapping the already-active mode is a no-op", async () => {
+    const api = await getApi();
+    hubState.deviceState = { mode: "cool" };
+    const { container } = render(<ControlScreen />);
+    const coolBtn = Array.from(container.querySelectorAll(".mode-btn")).find(
+      (b) => b.textContent.includes("Cool"),
+    );
+    fireEvent.click(coolBtn);
+    expect(api.setMode).not.toHaveBeenCalled();
+    expect(coolBtn.classList.contains("loading")).toBe(false);
   });
 });

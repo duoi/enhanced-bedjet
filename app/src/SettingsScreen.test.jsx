@@ -76,4 +76,15 @@ describe("SettingsScreen", () => {
       autoSyncClock: false,
     });
   });
+
+  it("syncs address input to latest hubAddr when entering edit mode", () => {
+    hubState.hubAddr = "10.0.0.1:8265";
+    const { rerender } = render(<SettingsScreen />);
+    hubState.hubAddr = "10.0.0.2:8265";
+    rerender(<SettingsScreen />);
+    fireEvent.click(screen.getByText("Edit"));
+    expect(screen.getByPlaceholderText("192.168.1.x:8265").value).toBe(
+      "10.0.0.2:8265",
+    );
+  });
 });

@@ -46,6 +46,7 @@ export function HubProvider({ children }) {
 
   const wsRef = useRef(null);
   const reconnectRef = useRef(null);
+  const backoffRef = useRef(1000);
 
   const setHubAddr = useCallback((addr) => {
     storeHubAddress(addr);
@@ -76,6 +77,7 @@ export function HubProvider({ children }) {
         }
       },
       () => {
+        backoffRef.current = 1000;
         setWsConnected(true);
         api.getDevice().then((d) => {
           setMetadata((prev) => (shallowEqual(prev, d.metadata) ? prev : d.metadata));
@@ -86,7 +88,10 @@ export function HubProvider({ children }) {
       },
       () => {
         setWsConnected(false);
-        reconnectRef.current = setTimeout(connect, 3000);
+        setBleConnected(false);
+        const delay = backoffRef.current;
+        backoffRef.current = Math.min(10000, backoffRef.current * 2);
+        reconnectRef.current = setTimeout(connect, delay);
       },
     );
     wsRef.current = ws;
@@ -94,7 +99,21 @@ export function HubProvider({ children }) {
 
   useEffect(() => {
     connect();
+    const handleWake = () => {
+      if (document.visibilityState === "visible" && (!wsRef.current || wsRef.current.readyState === WebSocket.CLOSED)) {
+        backoffRef.current = 1000;
+        connect();
+      }
+    };
+    const handleOnline = () => {
+      backoffRef.current = 1000;
+      connect();
+    };
+    document.addEventListener("visibilitychange", handleWake);
+    window.addEventListener("online", handleOnline);
     return () => {
+      document.removeEventListener("visibilitychange", handleWake);
+      window.removeEventListener("online", handleOnline);
       clearTimeout(reconnectRef.current);
       const ws = wsRef.current;
       if (ws) {

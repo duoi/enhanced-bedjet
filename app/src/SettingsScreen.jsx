@@ -106,7 +106,13 @@ export default function SettingsScreen() {
             <span className="hub-addr-display">
               {hubAddr || "Not set"}
             </span>
-            <button onClick={() => setEditingAddr(true)} className="icon-btn">
+            <button
+              onClick={() => {
+                setAddrInput(hubAddr || "");
+                setEditingAddr(true);
+              }}
+              className="icon-btn"
+            >
               Edit
             </button>
           </div>

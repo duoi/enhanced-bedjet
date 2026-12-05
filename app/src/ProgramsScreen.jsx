@@ -209,15 +209,22 @@ function ProgramCard({ program, onEdit, onPlay }) {
 
 const DAY_LABELS = ["M", "T", "W", "T", "F", "S", "S"];
 
+function inferStepMode(temperatureC) {
+  return (temperatureC ?? 22) <= 22.5 ? "cool" : "extended_heat";
+}
+
 function ProgramEditor({ program, unit, onSave, onDelete, onActivate, onBack }) {
   const [name, setName] = useState(program.name || "");
-  const [scheduled, setScheduled] = useState(!!program.startTime);
+  const [scheduled, setScheduled] = useState(
+    Boolean(program.startTime && program.days && program.days.length > 0),
+  );
   const [startTime, setStartTime] = useState(program.startTime || "22:00");
   const [days, setDays] = useState(program.days || []);
   const [steps, setSteps] = useState(
     (program.steps || []).map((s) => ({ ...s })),
   );
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState("");
 
   const toggleDay = (dayIndex) => {
     setDays((prev) =>
@@ -235,6 +242,7 @@ function ProgramEditor({ program, unit, onSave, onDelete, onActivate, onBack }) 
     setSteps([
       ...steps,
       {
+        mode: "cool",
         temperatureC: 22,
         fanSpeedPercent: 50,
         durationMinutes: 30,
@@ -295,13 +303,21 @@ function ProgramEditor({ program, unit, onSave, onDelete, onActivate, onBack }) 
     });
   };
 
-  const errors = scheduled ? validateStepTimes(startTime, steps) : [];
+  const scheduleErrors =
+    scheduled && days.length === 0 ? ["Select at least one day for a scheduled program"] : [];
+  const errors = scheduled
+    ? [...scheduleErrors, ...validateStepTimes(startTime, steps)]
+    : [];
 
   const handleSave = async () => {
     if (!name.trim() || errors.length > 0) return;
     setSaving(true);
+    setSaveError("");
     try {
-      const apiSteps = steps.map(({ _endTime, startTime: _s, endTime: _e, ...rest }) => rest);
+      const apiSteps = steps.map(({ _endTime, startTime: _s, endTime: _e, timingType: _t, ...rest }) => ({
+        ...rest,
+        mode: rest.mode || inferStepMode(rest.temperatureC),
+      }));
       const data = { name: name.trim(), steps: apiSteps };
       if (scheduled) {
         data.startTime = startTime;
@@ -311,8 +327,8 @@ function ProgramEditor({ program, unit, onSave, onDelete, onActivate, onBack }) 
         data.days = [];
       }
       await onSave(data);
-    } catch {
-      /* handled by caller */
+    } catch (err) {
+      setSaveError(err?.message || "Failed to save program");
     }
     setSaving(false);
   };
@@ -385,11 +401,12 @@ function ProgramEditor({ program, unit, onSave, onDelete, onActivate, onBack }) 
         ))}
       </div>
 
-      {errors.length > 0 && (
+      {(errors.length > 0 || saveError) && (
         <div className="error-box">
           {errors.map((e, i) => (
             <div key={i}>{e}</div>
           ))}
+          {saveError && <div>{saveError}</div>}
         </div>
       )}
 

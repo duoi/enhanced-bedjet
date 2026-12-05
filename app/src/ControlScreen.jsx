@@ -33,6 +33,17 @@ export default function ControlScreen() {
   const [pendingMode, setPendingMode] = useState(null);
   const tempTimer = useRef(null);
   const fanTimer = useRef(null);
+  const modeTimer = useRef(null);
+  const tempPendingSend = useRef(false);
+  const fanPendingSend = useRef(false);
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(tempTimer.current);
+      clearTimeout(fanTimer.current);
+      clearTimeout(modeTimer.current);
+    };
+  }, []);
 
   const state = deviceState || {};
   const serverMode = state.mode || "standby";
@@ -51,13 +62,13 @@ export default function ControlScreen() {
   const fanPct = localFan ?? state.fanSpeedPercent ?? 0;
 
   useEffect(() => {
-    if (localTemp !== null && Math.abs(serverDisplay - tempDisplay) < 1) {
+    if (localTemp !== null && !tempPendingSend.current && Math.abs(serverDisplay - tempDisplay) < 1) {
       setLocalTemp(null);
     }
   }, [serverDisplay, localTemp, tempDisplay]);
 
   useEffect(() => {
-    if (localFan !== null && Math.abs((state.fanSpeedPercent ?? 0) - localFan) < 3) {
+    if (localFan !== null && !fanPendingSend.current && Math.abs((state.fanSpeedPercent ?? 0) - localFan) < 3) {
       setLocalFan(null);
     }
   }, [state.fanSpeedPercent, localFan]);
@@ -75,8 +86,10 @@ export default function ControlScreen() {
     (displayVal) => {
       const clamped = Math.max(minDisplay, Math.min(maxDisplay, displayVal));
       setLocalTemp(clamped);
+      tempPendingSend.current = true;
       clearTimeout(tempTimer.current);
       tempTimer.current = setTimeout(() => {
+        tempPendingSend.current = false;
         api.setTemperature(toApiTemp(Math.round(clamped), unit)).catch(() => setLocalTemp(null));
       }, 300);
     },
@@ -86,25 +99,46 @@ export default function ControlScreen() {
   const onFanChange = useCallback((pct) => {
     const clamped = Math.max(5, Math.min(100, Math.round(pct / 5) * 5));
     setLocalFan(clamped);
+    fanPendingSend.current = true;
     clearTimeout(fanTimer.current);
     fanTimer.current = setTimeout(() => {
+      fanPendingSend.current = false;
       api.setFanSpeed(clamped).catch(() => setLocalFan(null));
     }, 300);
   }, []);
 
   useEffect(() => {
     if (pendingMode != null && serverMode === pendingMode) {
+      clearTimeout(modeTimer.current);
       setPendingMode(null);
     }
   }, [serverMode, pendingMode]);
 
   const onModeChange = (modeId) => {
+    if (modeId === serverMode) return;
     setPendingMode(modeId);
     setLocalTemp(null);
     setLocalFan(null);
+    tempPendingSend.current = false;
+    fanPendingSend.current = false;
     clearTimeout(tempTimer.current);
     clearTimeout(fanTimer.current);
-    api.setMode(modeId).catch(() => setPendingMode(null));
+    clearTimeout(modeTimer.current);
+    modeTimer.current = setTimeout(() => {
+      setPendingMode(null);
+    }, 5000);
+    api
+      .setMode(modeId)
+      .then((res) => {
+        if (res && res.ok === false) {
+          clearTimeout(modeTimer.current);
+          setPendingMode(null);
+        }
+      })
+      .catch(() => {
+        clearTimeout(modeTimer.current);
+        setPendingMode(null);
+      });
   };
 
   const quickTemps =
